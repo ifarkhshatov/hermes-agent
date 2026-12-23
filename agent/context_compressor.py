@@ -1844,6 +1844,26 @@ def resolve_model_threshold(
     return float(model_thresholds[best[1]]) if best else default
 
 
+def resolve_model_override(
+    model: str, model_overrides: dict[str, Any] | None, provider: str = "",
+) -> dict[str, Any]:
+    """Per-model runtime overrides: longest matching ``model_overrides`` key wins, else ``{}``.
+
+    Same key grammar as ``model_thresholds`` (substring of the model name; prefix with
+    ``"<provider>:"`` to scope the rule to one route — a scoped key outranks a bare one of the
+    same substring). Non-dict values are ignored.
+    """
+    if not model_overrides or not model:
+        return {}
+    provider = (provider or "").strip().lower()
+    ranked = ((_model_threshold_key_rank(key, model, provider), key) for key in model_overrides)
+    best = max(((rank, key) for rank, key in ranked if rank is not None), default=None)
+    if best is None:
+        return {}
+    value = model_overrides.get(best[1])
+    return value if isinstance(value, dict) else {}
+
+
 def _memory_provider_section(memory_context: str) -> str:
     """Prompt block carrying the sanitized memory-provider JSON, or "" when empty."""
     sanitized = sanitize_memory_context(memory_context)
@@ -2426,6 +2446,51 @@ class ContextCompressor(
         """The trigger ``update_model`` would install, without mutating state."""
         return self._derive_trigger(model, context_length, provider)[2]
 
+    def _apply_model_runtime_overrides(self) -> None:
+        """Resolve ``compression.model_overrides`` for the current model/provider.
+
+        Honoured keys per model override (all optional; unknown keys are ignored):
+        ``prepare_ahead`` (bool; global ``compression.prepare_ahead`` otherwise),
+        ``summary_extra_body`` (dict merged into the aux summary request — e.g. a local reasoning
+        model's ``{"thinking_budget_tokens": 1024}``), ``summary_timeout`` (seconds; the aux summary
+        request timeout, bypassing the 300 s floor like an explicit timeout). The override follows
+        the model on a ``/model`` switch; a change re-arms the prepared-compaction state.
+        """
+        ov = resolve_model_override(self.model, self.model_overrides, self.provider)
+        flag = ov.get("prepare_ahead")
+        if isinstance(flag, bool):
+            prepare_ahead = flag
+        elif isinstance(flag, (int, float)):
+            prepare_ahead = bool(flag)
+        elif isinstance(flag, str) and flag.strip().lower() in {"1", "true", "yes", "on", "0", "false", "no", "off"}:
+            prepare_ahead = flag.strip().lower() in {"1", "true", "yes", "on"}
+        else:
+            prepare_ahead = self._base_prepare_ahead
+        body = ov.get("summary_extra_body")
+        summary_extra_body = dict(body) if isinstance(body, dict) and body else None
+        raw_timeout = ov.get("summary_timeout")
+        summary_timeout: float | None = None
+        if raw_timeout is not None and not isinstance(raw_timeout, bool):
+            try:
+                value = float(raw_timeout)
+            except (TypeError, ValueError):
+                value = 0.0
+            summary_timeout = value if value > 0 else None
+        previous = (
+            getattr(self, "prepare_ahead", None),
+            getattr(self, "summary_extra_body", None),
+            getattr(self, "summary_timeout", None),
+        )
+        self.prepare_ahead = prepare_ahead
+        self.summary_extra_body = summary_extra_body
+        self.summary_timeout = summary_timeout
+        current = (prepare_ahead, summary_extra_body, summary_timeout)
+        if not prepare_ahead:
+            self.prepared_compaction = None
+        elif previous != current or getattr(self, "prepared_compaction", None) is None:
+            from agent.prepared_compaction import PreparedCompaction
+            self.prepared_compaction = PreparedCompaction()
+
     def update_model(
         self, model: str, context_length: int, base_url: str = "", api_key: Any = "", provider: str = "",
         api_mode: str = "", max_tokens: int | None = None,
@@ -2434,6 +2499,8 @@ class ContextCompressor(
         runtime_changed = (model, provider, base_url, api_mode) != (self.model, self.provider, self.base_url, self.api_mode)
         self.model, self.base_url, self.api_key, self.provider, self.api_mode = model, base_url, api_key, provider, api_mode
         self.context_length = context_length
+        # Per-model compression.model_overrides follow the model across a /model switch.
+        self._apply_model_runtime_overrides()
         # max_tokens=None means "unspecified": keep the existing output reservation.
         # A switch that genuinely changes the output budget passes the new value explicitly. (#43547)
         if max_tokens is not None:
@@ -2564,6 +2631,7 @@ class ContextCompressor(
         proactive_prune_tokens: int = 0, proactive_prune_min_result_chars: int = 8000,
         proactive_prune_min_reclaim_tokens: int = 4096, min_tail_user_messages: int = 1, tail_mode: str = "lean",
         custom_providers: list | None = None,
+        model_overrides: dict[str, Any] | None = None, prepare_ahead: bool = False,
     ):
         self.model, self.base_url, self.api_key, self.provider, self.api_mode = model, base_url, api_key, provider, api_mode
         # "lean" = small clamped tail + verbatim-user summary section; "legacy" = 0.20*window tail.
@@ -2648,6 +2716,12 @@ class ContextCompressor(
         # Terminal summary failures (access/quota, network, empty content, finish_reason=length): compress()
         # must ABORT and preserve the session regardless of abort_on_summary_failure (see _TERMINAL_SUMMARY_FAILURES).
         self._clear_terminal_summary_failures()
+        # Per-model runtime overrides (compression.model_overrides); re-resolved on /model switch by
+        # update_model(). ``_base_prepare_ahead`` is the global compression.prepare_ahead value the
+        # override falls back to.
+        self.model_overrides: dict[str, Any] = model_overrides if isinstance(model_overrides, dict) else {}
+        self._base_prepare_ahead = bool(prepare_ahead)
+        self._apply_model_runtime_overrides()
 
     def update_from_response(self, usage: dict[str, Any]):
         """Update tracked token usage from API response."""
@@ -3341,6 +3415,12 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         }
         # Pinned route (stall fallback) replaces task routing so the retry leaves the stalled backend.
         self._apply_summary_route(call_kwargs, _pinned_summary_call_kwargs())
+        # Per-model summary-call controls (compression.model_overrides): an explicit timeout wins
+        # over auxiliary.compression.timeout, and extra_body layers over auxiliary.compression.extra_body.
+        if self.summary_timeout:
+            call_kwargs["timeout"] = float(self.summary_timeout)
+        if self.summary_extra_body:
+            call_kwargs["extra_body"] = dict(self.summary_extra_body)
         # Compression is atomic: protect the in-flight summary call from a mid-turn gateway interrupt.
         # Without this, an incoming user message aborts the summary and compression falls back to a degraded
         # static marker, losing the real handoff (#23975). Re-entrant: a main-model retry (_generate_summary

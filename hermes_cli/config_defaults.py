@@ -669,6 +669,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # scope it to one route ({"openai-codex:astra": 0.85} leaves Astra on OpenRouter/Nous at the
         # global value). The <512K floor (0.75) still applies raise-only on top.
         "model_thresholds": {},
+        # Per-model runtime overrides for the active model (same key grammar as model_thresholds:
+        # substring, optional "<provider>:" scope, longest match wins), e.g.
+        # {"qwen4local:qwen4-35b-a3b": {"prepare_ahead": false, "summary_timeout": 900,
+        #  "summary_extra_body": {"thinking_budget_tokens": 1024}}}. Honoured keys: prepare_ahead,
+        # summary_timeout (aux summary request timeout, seconds), summary_extra_body (merged into the
+        # aux summary request). Re-resolved on a /model switch, so a cloud model keeps its own settings.
+        "model_overrides": {},
         # Opt-in idle compaction (0 = off): a session resuming after this many idle seconds compacts up
         # front, before the first reply. Time-based complement to `threshold`; skipped when already at/below
         # threshold × target_ratio; honors the same cooldown/anti-thrash/lock guards. Example: 1800 = 30 min.
